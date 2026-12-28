@@ -443,7 +443,7 @@
                 }
 
                 const baseDir = import.meta.url.substring(0, import.meta.url.lastIndexOf('/') + 1);
-                const themeCoreModule = await import(`${baseDir}modules/theme-core.js?v=2.8.13-luker-0.1`);
+                const themeCoreModule = await import(`${baseDir}modules/theme-core.js?v=2.8.13-luker-0.1.1`);
                 const { getSolidRgbFromCssVar, getAdaptivePopoverBg, DEFAULT_THEME_PROPS, normalizeThemeObject } = themeCoreModule;
 
 
@@ -755,7 +755,8 @@
 
                 const originalContainer = originalSelect.parentElement;
                 if (!originalContainer) return;
-                const lukerRow = originalSelect.closest('.luker-us-theme-selector-row');
+                const lukerRow = originalSelect.closest('.luker-us-theme-selector-row')
+                    || (lukerThemes && originalSelect.closest('#UI-presets-block > .flex-container'));
                 if (!lukerRow) originalSelect.style.display = 'none';
 
                 const managerPanel = document.createElement('div');
@@ -2843,7 +2844,7 @@
                 }
                 function updateActiveState() {
                     const pu = typeof getPowerUser === 'function' ? getPowerUser() : null;
-                    const currentValue = originalSelect?.value || pu?.theme || '';
+                    const currentValue = lukerThemes?.getActive?.()?.key || originalSelect?.value || pu?.theme || '';
                     if (!currentValue) return;
 
                     let currentItem = themeItemMap.get(currentValue) || null;
@@ -4275,15 +4276,17 @@
                     }
                 }, { passive: true });
 
-                if (lukerThemes && eventTypes?.THEME_UPDATED) {
-                    eventSource.on(eventTypes.THEME_UPDATED, syncLukerTheme);
+                // 2.11.0-beta.1 切换成功后会保存设置，但还没有 THEME_UPDATED。
+                const themeUpdated = eventTypes?.THEME_UPDATED || eventTypes?.SETTINGS_UPDATED;
+                if (lukerThemes && themeUpdated) {
+                    eventSource.on(themeUpdated, syncLukerTheme);
                 }
 
                 originalSelect.addEventListener('change', (event) => {
                     const newThemeName = event.target.value;
                     if (!newThemeName) return;
                     if (lukerThemes) {
-                        // 原生选择器已触发异步应用，成功后由 THEME_UPDATED 同步。
+                        // 原生选择器已触发异步应用，等 Luker 确认后再同步。
                         return;
                     }
 

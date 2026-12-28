@@ -203,7 +203,7 @@ export function initThemeCore(options) {
     }
 
     const themesApi = window.SillyTavern?.getContext?.()?.themes;
-    const lukerThemes = typeof themesApi?.list === 'function' && typeof themesApi.apply === 'function' ? themesApi : null;
+    const lukerThemes = typeof themesApi?.list === 'function' ? themesApi : null;
     let allThemeObjects = [];
     const allThemeObjectsMap = new Map();
     const stKnownThemes = new Set(Array.from(originalSelect?.options || []).map(opt => opt.value));
@@ -217,7 +217,7 @@ export function initThemeCore(options) {
 
     async function apiRequest(endpoint, method = 'POST', body = {}, suppressToast = false) {
         try {
-            if (lukerThemes && endpoint === 'themes/save') {
+            if (typeof lukerThemes?.save === 'function' && endpoint === 'themes/save') {
                 const saved = await lukerThemes.save(body.name, body, { saveSettings: false });
                 if (!saved) throw new Error('无法保存主题：' + body.name);
                 return saved;
@@ -1120,7 +1120,7 @@ export function initThemeCore(options) {
 
     let lastLukerKey = originalSelect?.value;
     function syncLukerTheme() {
-        const active = lukerThemes.getActive();
+        const active = lukerThemes.getActive?.();
         const key = active?.key || active?.name;
         if (!key || key === lastLukerKey) return;
         lastLukerKey = key;
@@ -1131,6 +1131,14 @@ export function initThemeCore(options) {
         try {
             const entry = lukerThemes.list().find(t => (t.key || t.name) === key);
             if (!entry) throw new Error('主题不在当前目录中');
+            if (typeof lukerThemes.apply !== 'function') {
+                // 2.11.0-beta.1 由原生下拉框按选项的来源加载主题，失败时负责回滚。
+                const option = Array.from(originalSelect.options).find(o => o.value === key);
+                if (!option) throw new Error('原生选择器中没有该主题');
+                option.selected = true;
+                originalSelect.dispatchEvent(new Event('change', { bubbles: true }));
+                return;
+            }
             const applied = await lukerThemes.apply(entry.name, { source: entry.source });
             if (!applied) {
                 updateActiveState();

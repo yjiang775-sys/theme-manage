@@ -67,6 +67,12 @@
     grid-column: 1 / -1;
 }
 
+#UI-presets-block > #theme-manager-panel .theme-content {
+    max-height: 50vh;
+    max-height: 50dvh;
+    overflow-y: auto;
+}
+
 #theme-manager-panel {
     border-radius: 8px;
     width: 100%;
