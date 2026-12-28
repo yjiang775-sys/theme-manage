@@ -61,6 +61,12 @@
     min-width: 0 !important;
 }
 
+#UI-presets-block > #theme-manager-panel {
+    flex: 0 0 auto;
+    align-self: stretch;
+    grid-column: 1 / -1;
+}
+
 #theme-manager-panel {
     border-radius: 8px;
     width: 100%;

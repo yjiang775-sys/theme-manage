@@ -202,6 +202,8 @@ export function initThemeCore(options) {
         window.power_user = initialPu;
     }
 
+    const themesApi = window.SillyTavern?.getContext?.()?.themes;
+    const lukerThemes = typeof themesApi?.list === 'function' && typeof themesApi.apply === 'function' ? themesApi : null;
     let allThemeObjects = [];
     const allThemeObjectsMap = new Map();
     const stKnownThemes = new Set(Array.from(originalSelect?.options || []).map(opt => opt.value));
@@ -215,6 +217,11 @@ export function initThemeCore(options) {
 
     async function apiRequest(endpoint, method = 'POST', body = {}, suppressToast = false) {
         try {
+            if (lukerThemes && endpoint === 'themes/save') {
+                const saved = await lukerThemes.save(body.name, body, { saveSettings: false });
+                if (!saved) throw new Error('无法保存主题：' + body.name);
+                return saved;
+            }
             const headers = (typeof getRequestHeaders === 'function' ? getRequestHeaders() : {}) || {};
             if (!headers['Content-Type'] && !headers['content-type']) {
                 headers['Content-Type'] = 'application/json';
@@ -236,11 +243,42 @@ export function initThemeCore(options) {
         }
     }
 
+    // Luker 的目录项没有 CSS 或配色，只有读取完整文档后才能用于写入。
+    async function loadThemeDetails(key) {
+        if (!lukerThemes) return findThemeObject(key);
+        const entry = lukerThemes.list().find(t => (t.key || t.name) === key);
+        if (!entry) throw new Error('主题不在当前目录中：' + key);
+        const { readThemeDocument } = await import('/scripts/named-resource-read.js');
+        const doc = await readThemeDocument(entry.name, { source: entry.source });
+        if (!doc) throw new Error('无法读取主题：' + key);
+        const theme = normalizeThemeObject({ ...doc, name: key });
+        allThemeObjectsMap.set(key, theme);
+        return theme;
+    }
+
     async function getAllThemesFromAPI() {
+        if (lukerThemes) {
+            const { loadAllThemeDocuments } = await import('/scripts/named-resource-read.js');
+            const docs = await loadAllThemeDocuments();
+            const bySource = new Map(docs.map(doc => [doc.source + ':' + doc.name, doc]));
+            return lukerThemes.list().map(entry => {
+                const doc = bySource.get(entry.source + ':' + entry.name);
+                if (!doc) throw new Error('无法读取主题：' + entry.name);
+                const name = entry.key || entry.name;
+                const theme = { ...doc, name };
+                allThemeObjectsMap.set(name, theme);
+                return theme;
+            });
+        }
         return (await apiRequest('settings/get', 'POST', {})).themes || [];
     }
 
     async function getCachedThemes() {
+        if (lukerThemes) {
+            const entries = lukerThemes.list();
+            if (!Array.isArray(entries)) throw new Error('Luker 返回的主题目录格式异常');
+            return entries.map(t => ({ ...t, name: t.key || t.name }));
+        }
         const now = Date.now();
         if (_themesCache && (now - _themesCacheTime) < CACHE_TTL) {
             return _themesCache;
@@ -825,6 +863,13 @@ export function initThemeCore(options) {
         console.log(`[Theme Manager Delete] 开始擦除物理文件: "${themeName}"`);
 
         const rawName = String(themeName).trim();
+        if (lukerThemes) {
+            const entry = lukerThemes.list().find(t => (t.key || t.name) === rawName);
+            if (!entry || entry.builtin) return false;
+            await lukerThemes.delete(entry.name);
+            updateSTThemeMemory({ name: rawName }, 'delete', rawName);
+            return true;
+        }
         try {
             await apiRequest('themes/delete', 'POST', { name: rawName }, true);
             console.log(`[Theme Manager Delete] ✅ 成功精准擦除磁盘文件: "${rawName}.json"`);
@@ -935,6 +980,7 @@ export function initThemeCore(options) {
     }
 
     function deduplicateSelectOptions(selectEl) {
+        if (lukerThemes) return;
         if (!selectEl || !selectEl.options) return;
         const pu = getPowerUser();
         const activeVal = pu?.theme || selectEl.value || '';
@@ -979,6 +1025,7 @@ export function initThemeCore(options) {
     }
 
     function manualUpdateOriginalSelect(action, oldName, newName) {
+        if (lukerThemes) return syncStKnownThemes();
         const select = originalSelect || document.querySelector('#themes');
         if (!select) return;
         console.log(`[Theme Manager] manualUpdateOriginalSelect: action=${action}, oldName=${oldName}, newName=${newName}`);
@@ -1028,7 +1075,76 @@ export function initThemeCore(options) {
         }
     }
 
+    function finishThemeSwitch(cleanTheme) {
+        try {
+            const bindings = getThemeBackgroundBindings();
+            const boundBg = bindings ? bindings[cleanTheme.name] : null;
+            if (boundBg) {
+                applyBackgroundDirectly(boundBg);
+            }
+        } catch (e) {
+            console.error('[Theme Manager] 应用绑定背景失败:', e);
+        }
+
+        if (typeof SillyTavern !== 'undefined' && SillyTavern.getContext) {
+            try {
+                const ctx = SillyTavern.getContext();
+                if (!lukerThemes && ctx?.saveSettingsDebounced) ctx.saveSettingsDebounced();
+                if (ctx?.chat_metadata) {
+                    ctx.chat_metadata.theme = cleanTheme.name;
+                    if (typeof ctx.saveMetadataDebounced === 'function') ctx.saveMetadataDebounced();
+                }
+                if (ctx?.chatMetadata) {
+                    ctx.chatMetadata.theme = cleanTheme.name;
+                }
+            } catch (e) {}
+        }
+
+        updateActiveState();
+
+        try {
+            localStorage.setItem('themeManager_lastActiveTheme', cleanTheme.name);
+            localStorage.setItem('themeManager_lastThemeSwitchTime', String(Date.now()));
+        } catch (e) {}
+
+        try {
+            document.dispatchEvent(new CustomEvent('themeManager:themeChanged', {
+                detail: { themeName: cleanTheme.name, themeObj: cleanTheme }
+            }));
+        } catch (e) {}
+    }
+
+    function currentLukerTheme(key) {
+        return _powerUserModule?.getThemeObject?.(key) || allThemeObjectsMap.get(key);
+    }
+
+    let lastLukerKey = originalSelect?.value;
+    function syncLukerTheme() {
+        const active = lukerThemes.getActive();
+        const key = active?.key || active?.name;
+        if (!key || key === lastLukerKey) return;
+        lastLukerKey = key;
+        finishThemeSwitch(currentLukerTheme(key) || { name: key });
+    }
+
+    async function applyLukerTheme(key) {
+        try {
+            const entry = lukerThemes.list().find(t => (t.key || t.name) === key);
+            if (!entry) throw new Error('主题不在当前目录中');
+            const applied = await lukerThemes.apply(entry.name, { source: entry.source });
+            if (!applied) {
+                updateActiveState();
+                return;
+            }
+            syncLukerTheme();
+        } catch (error) {
+            console.error('[Theme Manager] 切换主题失败', error);
+            toastr.error('切换主题失败：' + error.message);
+        }
+    }
+
     function applyThemeDirect(themeName) {
+        if (lukerThemes) return applyLukerTheme(themeName);
         if (!themeName) return;
         console.log(`[TM-TRACE] [APPLY-DIRECT-START] themeName="${themeName}", pu.theme="${getPowerUser()?.theme}", select.value="${originalSelect?.value}"`);
         console.log(`[Theme Manager] 切换至主题: "${themeName}"`);
@@ -1263,42 +1379,7 @@ export function initThemeCore(options) {
                 if (counter) counter.value = shadowVal;
             }
 
-            try {
-                const bindings = getThemeBackgroundBindings();
-                const boundBg = bindings ? bindings[cleanTheme.name] : null;
-                if (boundBg) {
-                    applyBackgroundDirectly(boundBg);
-                }
-            } catch (e) {
-                console.error('[Theme Manager] 应用绑定背景失败:', e);
-            }
-
-            if (typeof SillyTavern !== 'undefined' && SillyTavern.getContext) {
-                try {
-                    const ctx = SillyTavern.getContext();
-                    if (ctx?.saveSettingsDebounced) ctx.saveSettingsDebounced();
-                    if (ctx?.chat_metadata) {
-                        ctx.chat_metadata.theme = cleanTheme.name;
-                        if (typeof ctx.saveMetadataDebounced === 'function') ctx.saveMetadataDebounced();
-                    }
-                    if (ctx?.chatMetadata) {
-                        ctx.chatMetadata.theme = cleanTheme.name;
-                    }
-                } catch (e) {}
-            }
-
-            updateActiveState();
-
-            try {
-                localStorage.setItem('themeManager_lastActiveTheme', cleanTheme.name);
-                localStorage.setItem('themeManager_lastThemeSwitchTime', String(Date.now()));
-            } catch (e) {}
-
-            try {
-                document.dispatchEvent(new CustomEvent('themeManager:themeChanged', { 
-                    detail: { themeName: cleanTheme.name, themeObj: cleanTheme } 
-                }));
-            } catch (e) {}
+            finishThemeSwitch(cleanTheme);
         } finally {
             _isSwitchingTheme = false;
             console.log(`[TM-TRACE] [APPLY-DIRECT-DONE] themeName="${themeName}", pu.theme="${getPowerUser()?.theme}", select.value="${originalSelect?.value}"`);
@@ -1335,6 +1416,10 @@ export function initThemeCore(options) {
 
     return {
         getPowerUser,
+        lukerThemes,
+        loadThemeDetails,
+        currentLukerTheme,
+        syncLukerTheme,
         allThemeObjects,
         allThemeObjectsMap,
         stKnownThemes,

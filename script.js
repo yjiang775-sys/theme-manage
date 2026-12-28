@@ -443,7 +443,7 @@
                 }
 
                 const baseDir = import.meta.url.substring(0, import.meta.url.lastIndexOf('/') + 1);
-                const themeCoreModule = await import(`${baseDir}modules/theme-core.js?v=2.8.13`);
+                const themeCoreModule = await import(`${baseDir}modules/theme-core.js?v=2.8.13-luker-0.1`);
                 const { getSolidRgbFromCssVar, getAdaptivePopoverBg, DEFAULT_THEME_PROPS, normalizeThemeObject } = themeCoreModule;
 
 
@@ -519,6 +519,10 @@
                 });
                 const {
                     getPowerUser,
+                    lukerThemes,
+                    loadThemeDetails,
+                    currentLukerTheme,
+                    syncLukerTheme,
                     allThemeObjectsMap,
                     stKnownThemes,
                     findThemeObject,
@@ -738,6 +742,7 @@
                     getCurrentTheme: () => originalSelect?.value || _activeThemeItem?.dataset?.value || (typeof getPowerUser === 'function' ? getPowerUser()?.theme : null) || '',
                     getCurrentThemeObject: () => {
                         const cur = originalSelect?.value || _activeThemeItem?.dataset?.value || (typeof getPowerUser === 'function' ? getPowerUser()?.theme : null) || '';
+                        if (lukerThemes && cur) return currentLukerTheme(cur);
                         return cur ? allThemeObjectsMap.get(cur) : null;
                     },
                     getAllThemes: () => Array.from(allThemeObjectsMap.values()),
@@ -750,7 +755,8 @@
 
                 const originalContainer = originalSelect.parentElement;
                 if (!originalContainer) return;
-                originalSelect.style.display = 'none';
+                const lukerRow = originalSelect.closest('.luker-us-theme-selector-row');
+                if (!lukerRow) originalSelect.style.display = 'none';
 
                 const managerPanel = document.createElement('div');
                 managerPanel.id = 'theme-manager-panel';
@@ -912,26 +918,30 @@
                             </div>
                         </div>
                     </div>`;
-                originalContainer.prepend(managerPanel);
+                if (lukerRow) lukerRow.before(managerPanel);
+                else originalContainer.prepend(managerPanel);
 
                 const nativeButtonsContainer = managerPanel.querySelector('#native-buttons-container');
 
                 // === 彻底接管原生保存与另存为操作（断开原生可能并发冲突的监听器，统一走原子引擎） ===
                 let cleanUpdateButton = updateButton;
                 let cleanSaveAsButton = saveAsButton;
-                try {
-                    const clonedUpdate = updateButton.cloneNode(true);
-                    const clonedSaveAs = saveAsButton.cloneNode(true);
-                    if (updateButton.parentNode) updateButton.parentNode.replaceChild(clonedUpdate, updateButton);
-                    if (saveAsButton.parentNode) saveAsButton.parentNode.replaceChild(clonedSaveAs, saveAsButton);
-                    cleanUpdateButton = clonedUpdate;
-                    cleanSaveAsButton = clonedSaveAs;
-                } catch (e) {
-                    console.warn('[Theme Manager] 按钮克隆隔离失败，降级直接绑定:', e);
-                }
+                // Luker 的原生按钮负责区分内置与用户主题，并维护当前主题和草稿。
+                if (!lukerThemes) {
+                    try {
+                        const clonedUpdate = updateButton.cloneNode(true);
+                        const clonedSaveAs = saveAsButton.cloneNode(true);
+                        if (updateButton.parentNode) updateButton.parentNode.replaceChild(clonedUpdate, updateButton);
+                        if (saveAsButton.parentNode) saveAsButton.parentNode.replaceChild(clonedSaveAs, saveAsButton);
+                        cleanUpdateButton = clonedUpdate;
+                        cleanSaveAsButton = clonedSaveAs;
+                    } catch (e) {
+                        console.warn('[Theme Manager] 按钮克隆隔离失败，降级直接绑定:', e);
+                    }
 
-                nativeButtonsContainer.appendChild(cleanUpdateButton);
-                nativeButtonsContainer.appendChild(cleanSaveAsButton);
+                    nativeButtonsContainer.appendChild(cleanUpdateButton);
+                    nativeButtonsContainer.appendChild(cleanSaveAsButton);
+                }
 
                 // 辅助函数：统一让激活中的输入框失焦并微延时，确保移动端虚拟键盘收起、IME完成合成、DOM数据完全提交
                 async function flushActiveInputState() {
@@ -1049,7 +1059,7 @@
                     });
                 };
 
-                bindRobustActionButton(cleanUpdateButton, executeThemeUpdate);
+                if (!lukerThemes) bindRobustActionButton(cleanUpdateButton, executeThemeUpdate);
 
                 // 2. 深度接管“另存为新主题” (Save As New Theme)
                 let _isSavingAsTheme = false;
@@ -1111,7 +1121,7 @@
                     }
                 };
 
-                bindRobustActionButton(cleanSaveAsButton, executeThemeSaveAs);
+                if (!lukerThemes) bindRobustActionButton(cleanSaveAsButton, executeThemeSaveAs);
 
                 const header = managerPanel.querySelector('#theme-manager-header');
                 const content = managerPanel.querySelector('#theme-manager-content');
@@ -1264,7 +1274,7 @@
                         if (stKnownThemes && stKnownThemes.size > 0) {
                             stKnownThemes.forEach(k => { if (k) serverThemeNames.add(k); });
                         }
-                        if (originalSelect && originalSelect.options) {
+                        if (!lukerThemes && originalSelect && originalSelect.options) {
                             const pu = typeof getPowerUser === 'function' ? getPowerUser() : null;
                             const lastActive = localStorage.getItem('themeManager_lastActiveTheme');
                             const activeVal = (lastActive && serverThemeNames.has(lastActive)) ? lastActive : (pu?.theme || originalSelect.value || '');
@@ -1332,7 +1342,7 @@
                         buildThemeListLazy(scrollTop);
 
                     } catch (err) {
-                        contentWrapper.innerHTML = '加载主题失败，请检查浏览器控制台获取更多信息。';
+                        contentWrapper.textContent = '加载主题失败：' + (err.message || String(err));
                         console.error(err);
                     }
                 }
@@ -1346,6 +1356,14 @@
                     try {
                         // 1. 清除扩展内存缓存
                         invalidateThemesCache();
+
+                        if (lukerThemes) {
+                            const { rehydrateThemeFromServer } = await import('/scripts/power-user.js');
+                            await rehydrateThemeFromServer();
+                            await buildThemeUI();
+                            if (showToast && contentWrapper.querySelector('.theme-list')) toastr.success('已同步 Luker 主题目录');
+                            return;
+                        }
 
                         // 2. 从后端直接全量重新拉取磁盘上的所有主题文件数据
                         let freshThemes = await getAllThemesFromAPI();
@@ -2859,6 +2877,15 @@
                         _activeThemeItem.classList.add('active');
                     }
                 }
+                // 内置项和用户主题可能同名，不能让只读项进入插件的本地移除流程。
+                function hasBuiltinTheme(names) {
+                    if (!lukerThemes) return false;
+                    const selected = new Set(names);
+                    if (!lukerThemes.list().some(t => t.builtin && selected.has(t.key || t.name))) return false;
+                    toastr.warning('Luker 内置主题只读，请先另存为用户主题。');
+                    return true;
+                }
+
                 let performBatchRename = () => {};
                 let openBatchRenamePopup = () => {};
                 try {
@@ -3644,9 +3671,19 @@
                     openTagRemovalPopup(Array.from(selectedForBatch));
                 });
 
-                document.querySelector('#batch-rename-btn')?.addEventListener('click', () => {
+                document.querySelector('#batch-rename-btn')?.addEventListener('click', async () => {
                     if (selectedForBatch.size === 0) { toastr.info('请先选择至少一个主题。'); return; }
-                    openBatchRenamePopup(Array.from(selectedForBatch));
+                    const names = Array.from(selectedForBatch);
+                    if (hasBuiltinTheme(names)) return;
+                    if (lukerThemes) {
+                        try {
+                            for (const name of names) await loadThemeDetails(name);
+                        } catch (error) {
+                            toastr.error('读取主题失败：' + error.message);
+                            return;
+                        }
+                    }
+                    openBatchRenamePopup(names);
                 });
 
                 manageTagsBtn.addEventListener('click', () => {
@@ -3663,7 +3700,7 @@
                         getSelectedForBatch: () => selectedForBatch,
                         getFilteredThemes: () => (typeof filteredThemes !== 'undefined' ? filteredThemes : allParsedThemes),
                         findThemeObject,
-                        getCachedThemes,
+                        getCachedThemes: lukerThemes ? getAllThemesFromAPI : getCachedThemes,
                         callGenericPopup,
                         toastr,
                         escapeHtml,
@@ -3754,7 +3791,9 @@
                 }
 
 
-                document.querySelector('#batch-delete-btn').addEventListener('click', performBatchDelete);
+                document.querySelector('#batch-delete-btn').addEventListener('click', () => {
+                    if (!hasBuiltinTheme(selectedForBatch)) performBatchDelete();
+                });
 
                 // --- 全选按钮 (Select All) ---
                 const batchSelectAllBtn = managerPanel.querySelector('#batch-select-all-btn');
@@ -3942,7 +3981,16 @@
                             return;
                         }
 
+                        if (button?.matches('.color-transfer-btn, .rename-btn, .delete-btn') && hasBuiltinTheme([themeName])) return;
                         if (button && button.classList.contains('color-transfer-btn')) {
+                            if (lukerThemes) {
+                                try {
+                                    await getAllThemesFromAPI();
+                                } catch (error) {
+                                    toastr.error('读取配色失败：' + error.message);
+                                    return;
+                                }
+                            }
                             openColorTransferModal(themeName);
                             return;
                         }
@@ -3960,8 +4008,8 @@
                                 showLoader();
                                 try {
                                     // 1. 获取完整的主题对象（包含所有 CSS 与颜色字段，若内存缺少则向 API 重新拉取）
-                                    let fullThemeObj = findThemeObject(oldName);
-                                    if (!fullThemeObj || (!fullThemeObj.main_text_color && !fullThemeObj.custom_css)) {
+                                    let fullThemeObj = await loadThemeDetails(oldName);
+                                    if (!lukerThemes && (!fullThemeObj || (!fullThemeObj.main_text_color && !fullThemeObj.custom_css))) {
                                         const allThemesFromAPI = await getAllThemesFromAPI();
                                         const fetched = allThemesFromAPI.find(t => t && t.name === oldName);
                                         if (fetched) fullThemeObj = fetched;
@@ -4064,6 +4112,7 @@
 
                                     // 先发起物理磁盘擦除（此时 ST 内存尚未清除，findThemeObject 可以找到准确数据）
                                     const deleteTask = deleteTheme(themeName, targetThemeObj);
+                                    if (lukerThemes && !(await deleteTask)) return;
 
                                     // 0ms 乐观 UI 删除：立刻从视口移除 DOM 节点并清除数据及关系映射
                                     manualUpdateOriginalSelect('delete', themeName);
@@ -4106,7 +4155,7 @@
                                         handleAutoThemeDeleted(themeName);
                                     }
 
-                                    if (isCurrentlyActive) {
+                                    if (isCurrentlyActive && !lukerThemes) {
                                         const azureOption = findOptionByValue(originalSelect, 'Azure');
                                         const fallbackName = azureOption ? 'Azure' : (originalSelect.options[0]?.value || '');
                                         if (fallbackName) {
@@ -4226,9 +4275,17 @@
                     }
                 }, { passive: true });
 
+                if (lukerThemes && eventTypes?.THEME_UPDATED) {
+                    eventSource.on(eventTypes.THEME_UPDATED, syncLukerTheme);
+                }
+
                 originalSelect.addEventListener('change', (event) => {
                     const newThemeName = event.target.value;
                     if (!newThemeName) return;
+                    if (lukerThemes) {
+                        // 原生选择器已触发异步应用，成功后由 THEME_UPDATED 同步。
+                        return;
+                    }
 
                     const switching = (typeof isSwitchingTheme === 'function') ? isSwitchingTheme() : false;
                     const err = new Error();
